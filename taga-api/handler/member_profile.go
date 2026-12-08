@@ -46,10 +46,12 @@ func GetMemberProfileByToken(c *gin.Context) {
 			delete(member, "password")
 			isPaid := checkAnnualSubscriptionStatus(memberID.(string))
 			if !isPaid {
-				if subActive, ok := member["subscription_active"].(bool); ok && subActive {
-					isPaid = true
-				} else if pStatus, ok := member["payment_status"].(string); ok && strings.EqualFold(pStatus, "Paid") {
-					isPaid = true
+				if isOfflineSubscriptionValid(member, time.Now()) {
+					if subActive, ok := member["subscription_active"].(bool); ok && subActive {
+						isPaid = true
+					} else if pStatus, ok := member["payment_status"].(string); ok && strings.EqualFold(pStatus, "Paid") {
+						isPaid = true
+					}
 				}
 			}
 			member["isPaid"] = isPaid
@@ -275,28 +277,25 @@ func CreateEditRequest(c *gin.Context) {
 }
 
 // GetMemberNotifications godoc
-// @Summary Get notifications for a member
+// @Summary Get active announcements for members
 // @Tags Member Notifications
 // @Accept json
 // @Produce json
 // @Security BearerAuth
-// @Param member_id query string true "Member ID"
-// @Success 200 {array} model.MemberNotification
+// @Param member_id query string false "Member ID"
+// @Success 200 {array} model.Notification
 // @Router /api/member/notifications [get]
 func GetMemberNotifications(c *gin.Context) {
-	memberID := c.Query("member_id")
-	if memberID == "" {
-		respondError(c, http.StatusBadRequest, "member_id is required")
-		return
-	}
-
-	notifications, err := readMemberNotificationsFromFile(memberID)
+	announcements, err := GetActiveAnnouncements()
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "Failed to read notifications")
 		return
 	}
+	if announcements == nil {
+		announcements = []model.Notification{}
+	}
 
-	respondOK(c, notifications)
+	respondOK(c, announcements)
 }
 
 // MarkNotificationRead godoc
@@ -309,13 +308,7 @@ func GetMemberNotifications(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/member/notifications/{id}/read [put]
 func MarkNotificationRead(c *gin.Context) {
-	notificationID := c.Param("id")
-	if err := markNotificationAsReadInFile(notificationID); err != nil {
-		respondError(c, http.StatusInternalServerError, "Failed to mark notification as read")
-		return
-	}
-
-	respondMessage(c, "Notification marked as read")
+	respondOK(c, gin.H{"message": "Notification marked as read", "status": "success"})
 }
 
 // GetUnreadCount godoc
@@ -324,89 +317,9 @@ func MarkNotificationRead(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Security BearerAuth
-// @Param member_id query string true "Member ID"
+// @Param member_id query string false "Member ID"
 // @Success 200 {object} map[string]interface{}
 // @Router /api/member/notifications/unread/count [get]
 func GetUnreadCount(c *gin.Context) {
-	memberID := c.Query("member_id")
-	if memberID == "" {
-		respondError(c, http.StatusBadRequest, "member_id is required")
-		return
-	}
-
-	count, err := getUnreadNotificationCountFromFile(memberID)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "Failed to get unread count")
-		return
-	}
-
-	respondOK(c, gin.H{"unread_count": count})
-}
-
-func readMemberNotificationsFromFile(memberID string) ([]model.MemberNotification, error) {
-	filePath := getMemberNotificationsFilePath()
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []model.MemberNotification{}, nil
-		}
-		return nil, err
-	}
-
-	var notifications []model.MemberNotification
-	if err := json.Unmarshal(data, &notifications); err != nil {
-		return nil, err
-	}
-
-	var memberNotifications []model.MemberNotification
-	for _, n := range notifications {
-		if n.MemberID == memberID {
-			memberNotifications = append(memberNotifications, n)
-		}
-	}
-	return memberNotifications, nil
-}
-
-func markNotificationAsReadInFile(notificationID string) error {
-	filePath := getMemberNotificationsFilePath()
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return err
-	}
-
-	var notifications []model.MemberNotification
-	if err := json.Unmarshal(data, &notifications); err != nil {
-		return err
-	}
-
-	now := time.Now()
-	for i := range notifications {
-		if notifications[i].ID == notificationID {
-			notifications[i].IsRead = true
-			notifications[i].ReadAt = &now
-			break
-		}
-	}
-
-	updatedData, err := json.MarshalIndent(notifications, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return os.WriteFile(filePath, updatedData, 0644)
-}
-
-func getUnreadNotificationCountFromFile(memberID string) (int, error) {
-	notifications, err := readMemberNotificationsFromFile(memberID)
-	if err != nil {
-		return 0, err
-	}
-
-	count := 0
-	for _, n := range notifications {
-		if !n.IsRead {
-			count++
-		}
-	}
-	return count, nil
+	respondOK(c, gin.H{"count": 0, "unread_count": 0})
 }

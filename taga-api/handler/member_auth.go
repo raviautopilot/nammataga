@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"taga-api/config"
 	"taga-api/model"
+	"taga-api/service"
 	"taga-api/service/audit"
 	"taga-api/service/auth"
 	"taga-api/service/jwt"
@@ -39,26 +38,15 @@ func checkAnnualSubscriptionStatus(memberID string) bool {
 
 	tagaId := getMemberTagaIdByUUID(memberID)
 	memberEmail := getMemberEmailByUUID(memberID)
-	cfg := config.GetConfig()
-	subsFile := filepath.Join(filepath.Dir(cfg.MembersFile), "..", "subscriptions", "member_subscriptions.json")
-	if _, err := os.Stat(subsFile); os.IsNotExist(err) {
-		subsFile = getMemberSubscriptionsFilePath()
-	}
 
-	data, err := os.ReadFile(subsFile)
+	subscriptions, err := service.ReadMemberSubscriptions()
 	if err != nil {
-		config.Logger.Warn("Failed to read subscriptions file", zap.Error(err))
-		return false
-	}
-
-	var subscriptions []model.MemberSubscription
-	if err := json.Unmarshal(data, &subscriptions); err != nil {
-		config.Logger.Warn("Failed to parse subscriptions", zap.Error(err))
+		config.Logger.Warn("Failed to read subscriptions", zap.Error(err))
 		return false
 	}
 
 	for _, sub := range subscriptions {
-		matchesMember := (tagaId != "" && sub.MemberID == tagaId) ||
+		matchesMember := (tagaId != "" && strings.EqualFold(sub.MemberID, tagaId)) ||
 			(memberID != "" && sub.MemberID == memberID) ||
 			(memberEmail != "" && strings.EqualFold(sub.MemberEmail, memberEmail))
 
@@ -182,6 +170,22 @@ func MemberLoginHandler(c *gin.Context) {
 		return
 	}
 
+	cleanIdentifier := strings.TrimSpace(req.Email)
+	if cleanIdentifier == "" {
+		respondError(c, http.StatusBadRequest, "Email or identifier is required")
+		return
+	}
+
+	// 1. Check if identifier directly matches a pending deletion request BEFORE any password check
+	if service.IsMemberDeletionPending("", cleanIdentifier) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":   service.PendingAccountMessage,
+			"message": service.PendingAccountMessage,
+			"status":  "deletion_pending",
+		})
+		return
+	}
+
 	members, err := readExistingMembers()
 	if err != nil {
 		config.Logger.Error("Failed to read members", zap.Error(err))
@@ -191,8 +195,18 @@ func MemberLoginHandler(c *gin.Context) {
 
 	var foundMember map[string]interface{}
 	for _, member := range members {
-		email, ok := member["emailId"].(string)
-		if ok && strings.EqualFold(email, req.Email) {
+		email, _ := member["emailId"].(string)
+		if email == "" {
+			email, _ = member["email"].(string)
+		}
+		uname, _ := member["username"].(string)
+		tId, _ := member["tagaId"].(string)
+		phone, _ := member["mobile_number"].(string)
+
+		if (email != "" && strings.EqualFold(email, cleanIdentifier)) ||
+			(uname != "" && strings.EqualFold(uname, cleanIdentifier)) ||
+			(tId != "" && strings.EqualFold(tId, cleanIdentifier)) ||
+			(phone != "" && phone == cleanIdentifier) {
 			foundMember = member
 			break
 		}
@@ -203,6 +217,35 @@ func MemberLoginHandler(c *gin.Context) {
 		return
 	}
 
+	memberID := utils.GetStringFromMap(foundMember, "id")
+	memberEmail := utils.GetStringFromMap(foundMember, "emailId")
+	if memberEmail == "" {
+		memberEmail = utils.GetStringFromMap(foundMember, "email")
+	}
+	memberName := utils.GetStringFromMap(foundMember, "name")
+	tagaID := utils.GetStringFromMap(foundMember, "tagaId")
+
+	// 2. CHECK IF ACCOUNT DELETION IS PENDING BEFORE PASSWORD COMPARISON
+	if service.IsMemberDeletionPending(memberID, memberEmail) ||
+		(tagaID != "" && service.IsMemberDeletionPending(tagaID, tagaID)) ||
+		service.IsMemberDeletionPending(memberID, cleanIdentifier) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":   service.PendingAccountMessage,
+			"message": service.PendingAccountMessage,
+			"status":  "deletion_pending",
+		})
+		return
+	}
+	if delStatus, ok := foundMember["deletion_status"].(string); ok && strings.EqualFold(delStatus, "pending") {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":   service.PendingAccountMessage,
+			"message": service.PendingAccountMessage,
+			"status":  "deletion_pending",
+		})
+		return
+	}
+
+	// 3. Verify member password only when deletion status is clear
 	storedPassword, ok := foundMember["password"].(string)
 	if !ok {
 		respondError(c, http.StatusUnauthorized, "Invalid credentials")
@@ -210,25 +253,23 @@ func MemberLoginHandler(c *gin.Context) {
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(storedPassword), []byte(req.Password)); err != nil {
-		config.Logger.Warn("Invalid password for member", zap.String("email", req.Email))
+		config.Logger.Warn("Invalid password for member", zap.String("identifier", cleanIdentifier))
 		// Audit failed login — use tagaId if resolvable, otherwise anonymous
-		tagaID := getMemberTagaIdByEmail(req.Email)
-		resID := tagaID
-		if tagaID == "" {
-			tagaID = "anonymous"
-			resID = req.Email
+		tID := tagaID
+		if tID == "" {
+			tID = "anonymous"
 		}
-		_ = audit.Log(c, tagaID, req.Email,
+		resID := cleanIdentifier
+		if memberEmail != "" {
+			resID = memberEmail
+		}
+		_ = audit.Log(c, tID, resID,
 			audit.ActionLoginFailed, audit.ModuleAuth,
-			"member", resID, fmt.Sprintf("Member login failed for %s: invalid password", req.Email),
+			"member", resID, fmt.Sprintf("Member login failed for %s: invalid password", cleanIdentifier),
 			nil, nil)
 		respondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
-
-	memberID := utils.GetStringFromMap(foundMember, "id")
-	memberEmail := utils.GetStringFromMap(foundMember, "emailId")
-	memberName := utils.GetStringFromMap(foundMember, "name")
 
 	firstLogin := false
 	if val, ok := foundMember["first_login"].(bool); ok {
@@ -253,10 +294,12 @@ func MemberLoginHandler(c *gin.Context) {
 
 	isPaid := checkAnnualSubscriptionStatus(memberID)
 	if !isPaid {
-		if subActive, ok := foundMember["subscription_active"].(bool); ok && subActive {
-			isPaid = true
-		} else if pStatus, ok := foundMember["payment_status"].(string); ok && strings.EqualFold(pStatus, "Paid") {
-			isPaid = true
+		if isOfflineSubscriptionValid(foundMember, time.Now()) {
+			if subActive, ok := foundMember["subscription_active"].(bool); ok && subActive {
+				isPaid = true
+			} else if pStatus, ok := foundMember["payment_status"].(string); ok && strings.EqualFold(pStatus, "Paid") {
+				isPaid = true
+			}
 		}
 	}
 
@@ -285,6 +328,8 @@ func MemberLoginHandler(c *gin.Context) {
 		"isPaid":                   isPaid,
 		"subscription_active":      isPaid,
 		"payment_status":           foundMember["payment_status"],
+		"subscription_year":        foundMember["subscription_year"],
+		"subscription_valid_until": foundMember["subscription_valid_until"],
 	}
 
 	respondOK(c, MemberLoginResponse{
@@ -296,7 +341,9 @@ func MemberLoginHandler(c *gin.Context) {
 	})
 
 	// Audit successful member login (after response so it does not delay the user)
-	tagaID := getMemberTagaIdByEmail(req.Email)
+	if tagaID == "" {
+		tagaID = getMemberTagaIdByEmail(req.Email)
+	}
 	if tagaID == "" {
 		tagaID = memberID
 	}
@@ -397,7 +444,7 @@ func ChangeMemberPasswordHandler(c *gin.Context) {
 
 	cfg := config.GetConfig()
 	data, _ := json.MarshalIndent(members, "", "  ")
-	if err := os.WriteFile(cfg.MembersFile, data, 0644); err != nil {
+	if err := utils.WriteFileAtomic(cfg.MembersFile, data, 0644); err != nil {
 		respondError(c, http.StatusInternalServerError, "Failed to save")
 		return
 	}

@@ -15,7 +15,8 @@ import {
     Building2,
     Calendar,
     CreditCard,
-    Shield
+    Shield,
+    Bell
 } from 'lucide-react';
 import { AboutUs } from './components/AboutUs';
 import { OfficeBearers } from "./components/OfficeBearers";
@@ -28,12 +29,16 @@ import { TAGATowers } from './components/TAGATowers';
 import { Membership } from './components/Membership';
 import { Events } from './components/Events';
 import { AuditLog } from './components/admin/AuditLog';
+import { AccountDeletion } from './components/AccountDeletion';
+import { NotificationBell } from './components/NotificationBell';
+import { PrivacyPolicyModal } from './components/PrivacyPolicyModal';
+import { TermsConditionsModal } from './components/TermsConditionsModal';
 import { getLogo } from './api/logo';
 import { getMemberProfile } from './api/member';
 import API_BASE_URL from "./config/api";
 
 type Page =
-    'home'
+    | 'home'
     | 'office-bearers'
     | 'member-login'
     | 'admin-login'
@@ -43,12 +48,15 @@ type Page =
     | 'taga-towers'
     | 'membership'
     | 'events'
-    | 'audit-log';
+    | 'audit-log'
+    | 'account-deletion'
+    | 'privacy-policy'
+    | 'terms-conditions';
 
 type UserType = 'general' | 'member' | 'subscriber';
 
-const authenticatedPages: Page[] = ['members', 'resources', 'grievance', 'taga-towers', 'membership'];
-const publicPages: Page[] = ['home', 'office-bearers', 'events', 'member-login', 'admin-login'];
+const authenticatedPages: Page[] = ['members', 'resources', 'grievance', 'taga-towers', 'membership', 'account-deletion'];
+const publicPages: Page[] = ['home', 'office-bearers', 'events', 'member-login', 'admin-login', 'privacy-policy', 'terms-conditions'];
 
 // 🔥 Helper: Read isPaid directly from localStorage (synchronous, no state lag)
 function getIsPaidFromStorage(): boolean {
@@ -71,6 +79,23 @@ export default function App() {
     const [logoUrl, setLogoUrl] = useState<string | null>(null);
     const [isInitialized, setIsInitialized] = useState(false);
     const [copyrightClickCount, setCopyrightClickCount] = useState(0);
+    const [membershipTab, setMembershipTab] = useState<'profile' | 'subscriptions' | 'announcements'>('profile');
+    const [privacyPolicyOpen, setPrivacyPolicyOpen] = useState(false);
+    const [termsConditionsOpen, setTermsConditionsOpen] = useState(false);
+
+    const handleBellClick = () => {
+        setMobileMenuOpen(false);
+        if (!isLoggedIn) {
+            navigateTo('member-login');
+            return;
+        }
+        if (isAdmin) {
+            navigateTo('members');
+            return;
+        }
+        setMembershipTab('announcements');
+        navigateTo('membership');
+    };
 
     // Ref to track whether a page change came from the popstate event (Back/Forward)
     // so we don't push a duplicate history entry.
@@ -114,6 +139,11 @@ export default function App() {
             window.history.replaceState({}, '', window.location.pathname);
             // Will set to audit-log after auth is checked below
         }
+
+        const isAccountDeletionRoute =
+            window.location.pathname === '/account-deletion' ||
+            window.location.hash === '#account-deletion' ||
+            window.location.hash === '#/account-deletion';
 
         if (pageParam && validQueryPages.includes(pageParam)) {
             setCurrentPage(pageParam);
@@ -160,7 +190,9 @@ export default function App() {
                 const isPaid = getIsPaidFromStorage();
                 setUserType(isPaid ? 'subscriber' : 'member');
 
-                if (savedPage && savedPage !== 'member-login' && savedPage !== 'admin-login') {
+                if (isAccountDeletionRoute) {
+                    restoredPage = 'account-deletion';
+                } else if (savedPage && savedPage !== 'member-login' && savedPage !== 'admin-login') {
                     // 🔥 FIX: If saved page is 'members', redirect to home instead
                     if (savedPage === 'members') {
                         restoredPage = 'home';
@@ -199,7 +231,10 @@ export default function App() {
                 localStorage.removeItem('member_role');
                 localStorage.removeItem('user');
 
-                if (savedPage && publicPages.includes(savedPage)) {
+                if (isAccountDeletionRoute) {
+                    sessionStorage.setItem('post_login_redirect', 'account-deletion');
+                    restoredPage = 'member-login';
+                } else if (savedPage && publicPages.includes(savedPage)) {
                     restoredPage = savedPage;
                 }
             }
@@ -221,6 +256,23 @@ export default function App() {
     // ==================== BROWSER BACK/FORWARD HANDLER ====================
     useEffect(() => {
         const handlePopState = (event: PopStateEvent) => {
+            const isAccountDeletionRoute =
+                window.location.pathname === '/account-deletion' ||
+                window.location.hash === '#account-deletion' ||
+                window.location.hash === '#/account-deletion';
+
+            if (isAccountDeletionRoute) {
+                isPopstateNav.current = true;
+                const token = localStorage.getItem('member_token');
+                if (!token) {
+                    sessionStorage.setItem('post_login_redirect', 'account-deletion');
+                    setCurrentPage('member-login');
+                } else {
+                    setCurrentPage('account-deletion');
+                }
+                return;
+            }
+
             const page = event.state?.page as Page;
             if (page) {
                 isPopstateNav.current = true;
@@ -233,6 +285,15 @@ export default function App() {
         window.addEventListener('popstate', handlePopState);
         return () => window.removeEventListener('popstate', handlePopState);
     }, []);
+
+    // Sync Privacy Policy modal if navigating directly to privacy-policy
+    useEffect(() => {
+        if (currentPage === 'privacy-policy') {
+            setPrivacyPolicyOpen(true);
+        } else if (currentPage === 'terms-conditions') {
+            setTermsConditionsOpen(true);
+        }
+    }, [currentPage]);
 
     // ==================== SAVE CURRENT PAGE TO LOCAL STORAGE ====================
     // Using localStorage instead of sessionStorage — sessionStorage is cleared when mobile browsers kill tabs
@@ -264,6 +325,14 @@ export default function App() {
         setIsLoggedIn(true);
         setIsAdmin(isAdminLogin);
         setUserType(isAdminLogin || isPaid ? 'subscriber' : 'member');
+
+        const postLoginRedirect = sessionStorage.getItem('post_login_redirect');
+        if (!isAdminLogin && postLoginRedirect === 'account-deletion') {
+            sessionStorage.removeItem('post_login_redirect');
+            navigateTo('account-deletion');
+            toast.success('Member logged in successfully');
+            return;
+        }
 
         const lastPage = localStorage.getItem('lastPage') as Page;
         const subscriberPages: Page[] = ['resources', 'taga-towers', 'grievance'];
@@ -330,6 +399,9 @@ export default function App() {
             'members': false, // 🔥 FIX: Members cannot access the 'members' page at all
             'member-login': !isLoggedIn,
             'audit-log': false, // Only admins can access audit log
+            'account-deletion': isLoggedIn && !isAdmin,
+            'privacy-policy': true,
+            'terms-conditions': true,
         };
 
         return accessControl[page] ?? true;
@@ -380,11 +452,17 @@ export default function App() {
 
         switch (currentPage) {
             case 'home':
-                return <AboutUs />;
+                return <AboutUs onNavigateToAnnouncements={handleBellClick} isAdmin={isAdmin} onOpenPrivacyPolicy={() => setPrivacyPolicyOpen(true)} onOpenTermsConditions={() => setTermsConditionsOpen(true)} />;
+            case 'privacy-policy':
+                return <AboutUs onNavigateToAnnouncements={handleBellClick} isAdmin={isAdmin} onOpenPrivacyPolicy={() => setPrivacyPolicyOpen(true)} onOpenTermsConditions={() => setTermsConditionsOpen(true)} />;
+            case 'terms-conditions':
+                return <AboutUs onNavigateToAnnouncements={handleBellClick} isAdmin={isAdmin} onOpenPrivacyPolicy={() => setPrivacyPolicyOpen(true)} onOpenTermsConditions={() => setTermsConditionsOpen(true)} />;
             case 'office-bearers':
                 return <OfficeBearers />;
+            case 'account-deletion':
+                return <AccountDeletion onNavigate={navigateTo} onLogout={handleLogout} />;
             case 'member-login':
-                return <MemberLogin onLogin={(paid) => handleLogin(false, paid !== undefined ? paid : getIsPaidFromStorage())} />;
+                return <MemberLogin onLogin={(paid) => handleLogin(false, paid !== undefined ? paid : getIsPaidFromStorage())} onNavigate={navigateTo} />;
             case 'admin-login':
                 return <AdminLogin onLogin={() => handleLogin(true)} />;
             case 'members':
@@ -393,13 +471,13 @@ export default function App() {
             case 'audit-log':
                 return <AuditLog isAdmin={isAdmin} />;
             case 'resources':
-                return <Resources isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} onNavigateToMembership={() => navigateTo('membership')} />;
+                return <Resources isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} onNavigateToMembership={() => { setMembershipTab('profile'); navigateTo('membership'); }} />;
             case 'grievance':
-                return <Grievance isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} onNavigateToMembership={() => navigateTo('membership')} />;
+                return <Grievance isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} onNavigateToMembership={() => { setMembershipTab('profile'); navigateTo('membership'); }} />;
             case 'taga-towers':
-                return <TAGATowers isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} isAdmin={isAdmin} onNavigateToMembership={() => navigateTo('membership')} />;
+                return <TAGATowers isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} isAdmin={isAdmin} onNavigateToMembership={() => { setMembershipTab('profile'); navigateTo('membership'); }} />;
             case 'membership':
-                return <Membership isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} />;
+                return <Membership isLoggedIn={isLoggedIn} isPaidMember={isPaidSubscriber} initialTab={membershipTab} onTabChange={(tab) => setMembershipTab(tab as any)} onNavigate={navigateTo} />;
             case 'events':
                 return <Events isLoggedIn={isLoggedIn} />;
             default:
@@ -437,7 +515,12 @@ export default function App() {
                                     <Button
                                         key={item.id}
                                         variant={currentPage === item.id ? "default" : "ghost"}
-                                        onClick={() => navigateTo(item.id as Page)}
+                                        onClick={() => {
+                                            if (item.id === 'membership') {
+                                                setMembershipTab('profile');
+                                            }
+                                            navigateTo(item.id as Page);
+                                        }}
                                         className="flex items-center space-x-2"
                                         size="sm"
                                         data-testid={`testid-${item.id}-button`}
@@ -447,22 +530,33 @@ export default function App() {
                                     </Button>
                                 );
                             })}
-                            {isLoggedIn && (
-                                <Button variant="outline" onClick={handleLogout} className="ml-4" size="sm" data-testid="testid-logout-button">
-                                    Logout
-                                </Button>
-                            )}
+                            <div className="ml-2 flex items-center space-x-2">
+                                {isLoggedIn && !isAdmin && currentPage !== 'admin-login' && (
+                                    <div className="flex items-center pl-2 border-l border-border/60">
+                                        <NotificationBell isLoggedIn={isLoggedIn} onClick={handleBellClick} />
+                                    </div>
+                                )}
+                                {isLoggedIn && (
+                                    <Button variant="outline" onClick={handleLogout} size="sm" data-testid="testid-logout-button">
+                                        Logout
+                                    </Button>
+                                )}
+                            </div>
                         </nav>
 
-                        <Button
-                            variant="ghost"
-                            size="sm"
-                            className="lg:hidden"
-                            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-                            data-testid="testid-mobile-menu-button"
-                        >
-                            {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-                        </Button>
+                        <div className="flex items-center space-x-1 lg:hidden">
+                            {isLoggedIn && !isAdmin && currentPage !== 'admin-login' && (
+                                <NotificationBell isLoggedIn={isLoggedIn} onClick={handleBellClick} />
+                            )}
+                            <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+                                data-testid="testid-mobile-menu-button"
+                            >
+                                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+                            </Button>
+                        </div>
                     </div>
 
                     {mobileMenuOpen && (
@@ -475,6 +569,9 @@ export default function App() {
                                             key={item.id}
                                             variant={currentPage === item.id ? "default" : "ghost"}
                                             onClick={() => {
+                                                if (item.id === 'membership') {
+                                                    setMembershipTab('profile');
+                                                }
                                                 navigateTo(item.id as Page);
                                                 setMobileMenuOpen(false);
                                             }}
@@ -487,6 +584,21 @@ export default function App() {
                                         </Button>
                                     );
                                 })}
+                                {isLoggedIn && !isAdmin && currentPage !== 'admin-login' && (
+                                    <Button
+                                        variant="ghost"
+                                        onClick={() => {
+                                            handleBellClick();
+                                            setMobileMenuOpen(false);
+                                        }}
+                                        className="flex items-center space-x-2 justify-start text-foreground"
+                                        size="sm"
+                                        data-testid="testid-mobile-announcements-button"
+                                    >
+                                        <Bell className="w-4 h-4" />
+                                        <span>Announcements</span>
+                                    </Button>
+                                )}
                                 {isLoggedIn && (
                                     <Button
                                         variant="outline"
@@ -525,22 +637,44 @@ export default function App() {
                             {" "}2026 Tamil Nadu Agriculture Graduates Association (TAGA). All rights reserved.
                         </p>
                         <p className="mt-2">Empowering agricultural graduates of the Tamil Nadu agriculture department with knowledge, unity, and progress.</p>
-                        {!isLoggedIn && (
-                            <div className="mt-4">
-                                <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => navigateTo('admin-login')}
-                                    className="text-xs text-muted-foreground hover:text-foreground"
-                                    data-testid="testid-admin-login-button"
-                                >
-                                    Administrative Access
-                                </Button>
-                            </div>
-                        )}
+<div className="mt-4 flex items-center justify-center gap-6 sm:gap-10">
+    <Button
+        variant="ghost"
+        size="sm"
+        onClick={() => setPrivacyPolicyOpen(true)}
+        className="text-xs text-muted-foreground hover:text-foreground"
+        data-testid="testid-privacy-policy-button"
+    >
+        Privacy Policy
+    </Button>
+
+    {!isLoggedIn && (
+        <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => navigateTo('admin-login')}
+            className="text-xs text-muted-foreground hover:text-foreground"
+            data-testid="testid-admin-login-button"
+        >
+            Administrative Access
+        </Button>
+    )}
+
+    <Button
+        variant="ghost"
+        size="sm"
+        onClick={() => setTermsConditionsOpen(true)}
+        className="text-xs text-muted-foreground hover:text-foreground"
+        data-testid="testid-terms-conditions-button"
+    >
+        Terms & Conditions
+    </Button>
+</div>
                     </div>
                 </div>
             </footer>
+            <PrivacyPolicyModal open={privacyPolicyOpen} onOpenChange={setPrivacyPolicyOpen} />
+            <TermsConditionsModal open={termsConditionsOpen} onOpenChange={setTermsConditionsOpen} />
             <Toaster />
         </div>
     );

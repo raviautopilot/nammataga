@@ -19,6 +19,7 @@ import (
 	"taga-api/service"
 	"taga-api/service/audit"
 	"taga-api/service/member"
+	"taga-api/utils"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -81,6 +82,8 @@ type AddMemberRequest struct {
 	CpsGpfNumber             string `json:"cpsGpfNumber"`
 	PaymentStatus            string `json:"paymentStatus"`
 	PaymentStatusSnake       string `json:"payment_status"`
+	SubscriptionYear         string `json:"subscription_year"`
+	SubscriptionValidUntil   string `json:"subscription_valid_until"`
 }
 
 type UpdateMemberRequest struct {
@@ -104,21 +107,25 @@ type UpdateMemberRequest struct {
 	CpsGpfNumber             string `json:"cps_gpf_number"`
 	PaymentStatus            string `json:"payment_status"`
 	PaymentStatusCamel       string `json:"paymentStatus"`
+	SubscriptionYear         string `json:"subscription_year"`
+	SubscriptionValidUntil   string `json:"subscription_valid_until"`
 }
 
 type MemberListItem struct {
-	ID               string `json:"id"`
-	TagaID           string `json:"tagaId"`
-	Name             string `json:"name"`
-	Initial          string `json:"initial"`
-	Gender           string `json:"gender"`
-	District         string `json:"district"`
-	Designation      string `json:"designation"`
-	RecruitmentBatch string `json:"recruitment_batch"`
-	MobileNumber     string `json:"mobile_number"`
-	Email            string `json:"email"`
-	PaymentStatus    string `json:"payment_status"`
-	MembershipStatus string `json:"membership_status"`
+	ID                     string `json:"id"`
+	TagaID                 string `json:"tagaId"`
+	Name                   string `json:"name"`
+	Initial                string `json:"initial"`
+	Gender                 string `json:"gender"`
+	District               string `json:"district"`
+	Designation            string `json:"designation"`
+	RecruitmentBatch       string `json:"recruitment_batch"`
+	MobileNumber           string `json:"mobile_number"`
+	Email                  string `json:"email"`
+	PaymentStatus          string `json:"payment_status"`
+	MembershipStatus       string `json:"membership_status"`
+	SubscriptionYear       string `json:"subscription_year,omitempty"`
+	SubscriptionValidUntil string `json:"subscription_valid_until,omitempty"`
 }
 
 type MemberListResponse struct {
@@ -257,6 +264,10 @@ func AddMember(c *gin.Context) {
 	}
 
 	for _, m := range existingMembers {
+		if tagaID, ok := m["tagaId"].(string); ok && req.TagaID != "" && strings.EqualFold(strings.TrimSpace(tagaID), strings.TrimSpace(req.TagaID)) {
+			respondError(c, http.StatusBadRequest, "TAGA ID already registered")
+			return
+		}
 		if email, ok := m["emailId"].(string); ok && email == req.Email {
 			respondError(c, http.StatusBadRequest, "Email already registered")
 			return
@@ -282,9 +293,21 @@ func AddMember(c *gin.Context) {
 		dob = "1995-10-01"
 	}
 	isPaid := strings.EqualFold(paymentStatus, "Paid")
+	now := time.Now()
+	var subYear, subValidUntil string
+	if isPaid {
+		subYear = req.SubscriptionYear
+		if subYear == "" {
+			subYear = utils.FinancialYear(now)
+		}
+		subValidUntil = req.SubscriptionValidUntil
+		if subValidUntil == "" {
+			subValidUntil = utils.SubscriptionValidUntil(now)
+		}
+	}
 
 	newMember := model.Member{
-		ID:                       uuid.New().String(),
+		ID:                       service.ResolveMemberUID(req.TagaID, req.Email, existingMembers),
 		TagaID:                   req.TagaID,
 		Username:                 req.Email,
 		Name:                     req.Name,
@@ -307,15 +330,20 @@ func AddMember(c *gin.Context) {
 		CpsGpfNumber:             req.CpsGpfNumber,
 		Password:                 string(hashedPassword),
 		FirstLogin:               true,
-		CreatedAt:                time.Now().Format(time.RFC3339),
+		CreatedAt:                now.Format(time.RFC3339),
 		PaymentStatus:            paymentStatus,
 		SubscriptionActive:       isPaid,
+		SubscriptionYear:         subYear,
+		SubscriptionValidUntil:   subValidUntil,
 	}
 
 	if err := member.SaveMember(newMember); err != nil {
 		respondError(c, http.StatusInternalServerError, "Failed to save member")
 		return
 	}
+
+	// Remove any previous deletion archive record for this member upon re-registration
+	_ = service.UnarchiveMember(newMember.TagaID, newMember.EmailId)
 
 	if isPaid {
 		tagaID := newMember.TagaID
@@ -463,7 +491,23 @@ func UpdateMember(c *gin.Context) {
 		}
 		if pStatus != "" {
 			members[i]["payment_status"] = pStatus
-			members[i]["subscription_active"] = strings.EqualFold(pStatus, "Paid")
+			isPaid := strings.EqualFold(pStatus, "Paid")
+			members[i]["subscription_active"] = isPaid
+			if isPaid {
+				now := time.Now()
+				subYear := req.SubscriptionYear
+				if subYear == "" {
+					subYear = utils.FinancialYear(now)
+				}
+				subValidUntil := req.SubscriptionValidUntil
+				if subValidUntil == "" {
+					subValidUntil = utils.SubscriptionValidUntil(now)
+				}
+				members[i]["subscription_year"] = subYear
+				members[i]["subscription_valid_until"] = subValidUntil
+			} else {
+				members[i]["subscription_active"] = false
+			}
 		}
 
 		members[i]["updated_at"] = time.Now().Format(time.RFC3339)
@@ -482,7 +526,7 @@ func UpdateMember(c *gin.Context) {
 		return
 	}
 
-	if err := os.WriteFile(cfg.MembersFile, updatedData, 0644); err != nil {
+	if err := utils.WriteFileAtomic(cfg.MembersFile, updatedData, 0644); err != nil {
 		respondError(c, http.StatusInternalServerError, "Failed to save members")
 		return
 	}
@@ -523,105 +567,79 @@ func DeleteMember(c *gin.Context) {
 		return
 	}
 
-	cfg := config.GetConfig()
-	data, err := os.ReadFile(cfg.MembersFile)
+	members, err := readExistingMembers()
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "Failed to read members")
 		return
 	}
 
-	var members []map[string]interface{}
-	if err := json.Unmarshal(data, &members); err != nil {
-		respondError(c, http.StatusInternalServerError, "Failed to parse members")
-		return
-	}
-
-	found := false
-	var deletedMember map[string]interface{}
-	var deletedName string
-	filtered := make([]map[string]interface{}, 0, len(members))
+	var targetMember map[string]interface{}
 	for _, m := range members {
 		id, _ := m["id"].(string)
 		if id == memberID {
-			found = true
-			deletedName, _ = m["name"].(string)
-			// Capture the member before deletion for audit
-			deletedMember = m
-			continue
+			targetMember = m
+			break
 		}
-		filtered = append(filtered, m)
 	}
 
-	if !found {
+	if targetMember == nil {
 		respondError(c, http.StatusNotFound, "Member not found")
 		return
 	}
 
-	updatedData, err := json.MarshalIndent(filtered, "", "  ")
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "Failed to save members")
-		return
-	}
-
-	if err := os.WriteFile(cfg.MembersFile, updatedData, 0644); err != nil {
-		respondError(c, http.StatusInternalServerError, "Failed to save members")
-		return
-	}
-
-	// Audit member deletion
-	resourceTagaID := ""
-	if deletedMember != nil {
-		resourceTagaID, _ = deletedMember["tagaId"].(string)
-	}
-	_ = audit.Log(c, "admin", getAdminUsername(c),
-		audit.ActionDelete, audit.ModuleMember,
-		"member", resourceTagaID,
-		fmt.Sprintf("Admin deleted member '%s' (tagaId: %s)", deletedName, resourceTagaID),
-		audit.Sanitize(deletedMember), nil)
-
-	// Cleanups and backups
-	memberEmail := getString(deletedMember, "emailId")
+	deletedName, _ := targetMember["name"].(string)
+	memberTagaID, _ := targetMember["tagaId"].(string)
+	memberEmail := getString(targetMember, "emailId")
 	if memberEmail == "" {
-		memberEmail = getString(deletedMember, "email") // fallback
+		memberEmail = getString(targetMember, "email")
 	}
-	
-	memberTagaID := getString(deletedMember, "tagaId")
-	
-	go cleanupMemberSubscriptions(memberID, memberTagaID)
-	go cleanupPaymentTransactions(memberID, memberTagaID)
-	go cleanupMemberPayments(memberEmail)
-	go cleanupMemberNotifications(memberID, memberTagaID)
-	go cleanupMembershipApplications(memberEmail)
-	go saveDeletedMember(deletedMember)
-	
+
+	// 1. Active Stay Safety Check
+	hasActiveStay, err := service.HasActiveStayAtTagaTowers(memberID, memberTagaID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "Failed to verify stay status")
+		return
+	}
+	if hasActiveStay {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":   service.ActiveStayMessage,
+			"message": service.ActiveStayMessage,
+		})
+		return
+	}
+
+	adminUsername := getAdminUsername(c)
+	if adminUsername == "" {
+		adminUsername = "admin"
+	}
+
+	// 2. Execute central deletion service
+	err = service.ExecuteAccountDeletion(c, memberID, memberTagaID, adminUsername, "Admin direct deletion", "")
+	if err != nil {
+		if err == service.ErrActiveStay {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":   service.ActiveStayMessage,
+				"message": service.ActiveStayMessage,
+			})
+			return
+		}
+		respondError(c, http.StatusInternalServerError, fmt.Sprintf("Failed to delete member: %s", err.Error()))
+		return
+	}
+
+	// Clean up legacy membership applications if applicable
+	if memberEmail != "" {
+		go cleanupMembershipApplications(memberEmail)
+	}
+
+	// CRITICAL ACCOUNTING FIX:
+	// cleanupPaymentTransactions and cleanupMemberPayments are STOPPED and NOT called!
+
 	respondMessage(c, fmt.Sprintf("Member '%s' deleted permanently", deletedName))
 }
 
 func cleanupMemberNotifications(memberID, memberTagaID string) {
-	if memberID == "" && memberTagaID == "" {
-		return
-	}
-	notificationsFile := filepath.Join("data", "notifications", "member_notifications.json")
-	data, err := os.ReadFile(notificationsFile)
-	if err != nil {
-		return
-	}
-
-	var notifs []map[string]interface{}
-	if err := json.Unmarshal(data, &notifs); err != nil {
-		return
-	}
-
-	filtered := make([]map[string]interface{}, 0, len(notifs))
-	for _, n := range notifs {
-		id, _ := n["member_id"].(string)
-		if id != memberID && id != memberTagaID {
-			filtered = append(filtered, n)
-		}
-	}
-
-	updatedData, _ := json.MarshalIndent(filtered, "", "  ")
-	os.WriteFile(notificationsFile, updatedData, 0644)
+	// No-op: individual member notifications eliminated in favor of broadcast announcements
 }
 
 func cleanupMembershipApplications(memberEmail string) {
@@ -721,31 +739,14 @@ func cleanupPaymentTransactions(memberID, memberTagaID string) {
 	}
 
 	updatedData, _ := json.MarshalIndent(filtered, "", "  ")
-	os.WriteFile(txnsPath, updatedData, 0644)
+	_ = utils.WriteFileAtomic(txnsPath, updatedData, 0644)
 }
 
 func cleanupMemberSubscriptions(memberID, memberTagaID string) {
-	subsPath := filepath.Join("data", "subscriptions", "member_subscriptions.json")
-	data, err := os.ReadFile(subsPath)
-	if err != nil {
+	if memberID == "" && memberTagaID == "" {
 		return
 	}
-
-	var subs []map[string]interface{}
-	if err := json.Unmarshal(data, &subs); err != nil {
-		return
-	}
-
-	filtered := make([]map[string]interface{}, 0, len(subs))
-	for _, s := range subs {
-		id, _ := s["member_id"].(string)
-		if id != memberID && id != memberTagaID {
-			filtered = append(filtered, s)
-		}
-	}
-
-	updatedData, _ := json.MarshalIndent(filtered, "", "  ")
-	_ = os.WriteFile(subsPath, updatedData, 0644)
+	_ = service.CleanupMemberSubscriptions(memberID, memberTagaID)
 }
 
 // BulkUploadMembers godoc
@@ -879,7 +880,7 @@ func BulkUploadMembers(c *gin.Context) {
 		}
 
 		newMember := map[string]interface{}{
-			"id":                        uuid.New().String(),
+			"id":                        service.ResolveMemberUID(reg.TagaID, reg.EmailId, existingMembers),
 			"tagaId":                    reg.TagaID,
 			"username":                  reg.EmailId,
 			"sno":                       idx + 1,
@@ -908,6 +909,11 @@ func BulkUploadMembers(c *gin.Context) {
 			"subscription_active":       isPaid,
 			"subscription_end_date":     nil,
 			"subscription_updated_at":   nil,
+		}
+		if isPaid {
+			now := time.Now()
+			newMember["subscription_year"] = utils.FinancialYear(now)
+			newMember["subscription_valid_until"] = utils.SubscriptionValidUntil(now)
 		}
 		existingMembers = append(existingMembers, newMember)
 		existingEmailMap[strings.ToLower(reg.EmailId)] = true
@@ -938,9 +944,13 @@ func BulkUploadMembers(c *gin.Context) {
 		return
 	}
 
-	if err := os.WriteFile(cfg.MembersFile, data, 0644); err != nil {
+	if err := utils.WriteFileAtomic(cfg.MembersFile, data, 0644); err != nil {
 		respondError(c, http.StatusInternalServerError, "Failed to save members")
 		return
+	}
+
+	for _, reg := range registrations {
+		_ = service.UnarchiveMember(reg.TagaID, reg.EmailId)
 	}
 
 	respondOK(c, result)
@@ -994,7 +1004,11 @@ func GetMembersList(c *gin.Context) {
 
 		paymentStatus := getPaymentStatusFromMember(m, subscriptionMap)
 		if paymentFilter != "" && paymentFilter != "all" {
-			if !strings.EqualFold(paymentStatus, paymentFilter) {
+			if strings.EqualFold(paymentFilter, "unpaid") {
+				if !strings.EqualFold(paymentStatus, "unpaid") && !strings.EqualFold(paymentStatus, "expired") {
+					continue
+				}
+			} else if !strings.EqualFold(paymentStatus, paymentFilter) {
 				continue
 			}
 		}
@@ -1017,18 +1031,20 @@ func GetMembersList(c *gin.Context) {
 		}
 
 		memberListItem := MemberListItem{
-			ID:               getString(m, "id"),
-			TagaID:           getString(m, "tagaId"),
-			Name:             getString(m, "name"),
-			Initial:          getString(m, "initial"),
-			Gender:           getString(m, "gender"),
-			District:         getString(m, "working_district"),
-			Designation:      getString(m, "designation"),
-			RecruitmentBatch: getString(m, "recruitment_batch"),
-			MobileNumber:     getString(m, "mobile_number"),
-			Email:            email,
-			PaymentStatus:    paymentStatus,
-			MembershipStatus: getMembershipStatus(m, subscriptionMap),
+			ID:                     getString(m, "id"),
+			TagaID:                 getString(m, "tagaId"),
+			Name:                   getString(m, "name"),
+			Initial:                getString(m, "initial"),
+			Gender:                 getString(m, "gender"),
+			District:               getString(m, "working_district"),
+			Designation:            getString(m, "designation"),
+			RecruitmentBatch:       getString(m, "recruitment_batch"),
+			MobileNumber:           getString(m, "mobile_number"),
+			Email:                  email,
+			PaymentStatus:          paymentStatus,
+			MembershipStatus:       getMembershipStatus(m, subscriptionMap),
+			SubscriptionYear:       getString(m, "subscription_year"),
+			SubscriptionValidUntil: getString(m, "subscription_valid_until"),
 		}
 		memberList = append(memberList, memberListItem)
 	}
@@ -1126,7 +1142,7 @@ func GetMemberStats(c *gin.Context) {
 		if getMembershipStatus(m, subscriptionMap) == "Active" {
 			active++
 		}
-		if paymentStatus == "Unpaid" {
+		if paymentStatus == "Unpaid" || paymentStatus == "Expired" {
 			unpaid++
 		}
 
@@ -1185,7 +1201,11 @@ func ExportMembersToExcel(c *gin.Context) {
 
 		if paymentStatus != "" && paymentStatus != "all" {
 			memberPaymentStatus := getMapString(memberMap, "payment_status")
-			if !strings.EqualFold(memberPaymentStatus, paymentStatus) {
+			if strings.EqualFold(paymentStatus, "unpaid") {
+				if !strings.EqualFold(memberPaymentStatus, "unpaid") && !strings.EqualFold(memberPaymentStatus, "expired") {
+					continue
+				}
+			} else if !strings.EqualFold(memberPaymentStatus, paymentStatus) {
 				continue
 			}
 		}
@@ -1662,6 +1682,15 @@ func parseExcelFileForBulk(filePath string) ([]RegistrationRequest, error) {
 
 func validateRegistration(req *RegistrationRequest, existingMembers []map[string]interface{}) []RegistrationError {
 	var errors []RegistrationError
+	if strings.TrimSpace(req.TagaID) != "" {
+		for _, member := range existingMembers {
+			if tagaID, ok := member["tagaId"].(string); ok && strings.EqualFold(strings.TrimSpace(tagaID), strings.TrimSpace(req.TagaID)) {
+				errors = append(errors, RegistrationError{Field: "tagaId", Message: "TAGA ID already registered"})
+				break
+			}
+		}
+	}
+
 	if strings.TrimSpace(req.Name) == "" {
 		errors = append(errors, RegistrationError{Field: "name", Message: "Name is required"})
 	}
@@ -1747,7 +1776,7 @@ func storeMemberDetails(req *RegistrationRequest, tempPassword string, existingM
 	}
 
 	newMember := map[string]interface{}{
-		"id":                        uuid.New().String(),
+		"id":                        service.ResolveMemberUID(req.TagaID, req.EmailId, existingMembers),
 		"tagaId":                    req.TagaID,
 		"username":                  req.EmailId,
 		"sno":                       req.SNo,
@@ -1787,7 +1816,12 @@ func storeMemberDetails(req *RegistrationRequest, tempPassword string, existingM
 		return fmt.Errorf("failed to marshal members: %w", err)
 	}
 
-	return os.WriteFile(membersFilePath, data, 0644)
+	if err := os.WriteFile(membersFilePath, data, 0644); err != nil {
+		return err
+	}
+
+	_ = service.UnarchiveMember(req.TagaID, req.EmailId)
+	return nil
 }
 
 func sendErrorEmailToAdmin(errors []map[string]interface{}) error {
@@ -1875,30 +1909,19 @@ func sendErrorEmailToAdmin(errors []map[string]interface{}) error {
 func loadSubscriptionPaymentMap() map[string]bool {
 	subscriptionMap := make(map[string]bool)
 
-	filePath := filepath.Join("data", "subscriptions", "member_subscriptions.json")
-	data, err := os.ReadFile(filePath)
+	subscriptions, err := service.ReadMemberSubscriptions()
 	if err != nil {
-		return subscriptionMap
-	}
-
-	var subscriptions []map[string]interface{}
-	if err := json.Unmarshal(data, &subscriptions); err != nil {
 		return subscriptionMap
 	}
 
 	now := time.Now()
 	for _, sub := range subscriptions {
-		subID, _ := sub["subscription_id"].(string)
-		if subID != "annual-subscription" {
+		if sub.SubscriptionID != "annual-subscription" {
 			continue
 		}
-		if email, ok := sub["member_email"].(string); ok {
-			if status, ok := sub["status"].(string); ok && status == "active" {
-				if endDateStr, ok := sub["end_date"].(string); ok {
-					if endDate, err := time.Parse(time.RFC3339, endDateStr); err == nil && now.Before(endDate) {
-						subscriptionMap[email] = true
-					}
-				}
+		if sub.Status == "active" && now.Before(sub.EndDate) {
+			if sub.MemberEmail != "" {
+				subscriptionMap[sub.MemberEmail] = true
 			}
 		}
 	}
@@ -1906,20 +1929,31 @@ func loadSubscriptionPaymentMap() map[string]bool {
 }
 
 func getPaymentStatusFromMember(m map[string]interface{}, subscriptionMap map[string]bool) string {
+	email := getString(m, "emailId")
+	if isPaid, exists := subscriptionMap[email]; exists && isPaid {
+		return "Paid"
+	}
+
+	now := time.Now()
 	if pStatus, ok := m["payment_status"].(string); ok && pStatus != "" {
 		if strings.EqualFold(pStatus, "Paid") {
-			return "Paid"
+			if isOfflineSubscriptionValid(m, now) {
+				return "Paid"
+			}
+			return "Expired"
 		}
 		if strings.EqualFold(pStatus, "Unpaid") {
 			return "Unpaid"
 		}
+		if strings.EqualFold(pStatus, "Expired") {
+			return "Expired"
+		}
 	}
 	if subActive, ok := m["subscription_active"].(bool); ok && subActive {
-		return "Paid"
-	}
-	email := getString(m, "emailId")
-	if isPaid, exists := subscriptionMap[email]; exists && isPaid {
-		return "Paid"
+		if isOfflineSubscriptionValid(m, now) {
+			return "Paid"
+		}
+		return "Expired"
 	}
 	return "Unpaid"
 }
@@ -1944,12 +1978,19 @@ func getAllMembersFromStorage() ([]map[string]interface{}, error) {
 		return nil, err
 	}
 
+	now := time.Now()
 	result := make([]map[string]interface{}, len(members))
 	for i, m := range members {
 		membershipStatus := "Inactive"
-		paymentStatusLower := strings.ToLower(m.PaymentStatus)
-		if paymentStatusLower == "paid" || m.SubscriptionActive {
-			membershipStatus = "Active"
+		paymentStatus := m.PaymentStatus
+		if strings.EqualFold(paymentStatus, "Paid") || m.SubscriptionActive {
+			if isMemberOfflinePaidValid(m, now) {
+				membershipStatus = "Active"
+				paymentStatus = "Paid"
+			} else {
+				membershipStatus = "Inactive"
+				paymentStatus = "Expired"
+			}
 		}
 
 		result[i] = map[string]interface{}{
@@ -1973,8 +2014,10 @@ func getAllMembersFromStorage() ([]map[string]interface{}, error) {
 			"date_of_birth":             m.DateOfBirth,
 			"residential_address":       m.ResidentialAddress,
 			"permanent_address":         m.PermanentAddress,
-			"payment_status":            m.PaymentStatus,
+			"payment_status":            paymentStatus,
 			"membership_status":         membershipStatus,
+			"subscription_year":         m.SubscriptionYear,
+			"subscription_valid_until":  m.SubscriptionValidUntil,
 		}
 	}
 	return result, nil
